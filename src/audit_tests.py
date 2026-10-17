@@ -265,11 +265,20 @@ check("CRIT-02 exposure 86.5% (CI spans 90%) does NOT FAIL under the Wilson rule
 out = run_gate(gate_df([["Z", "B", 0, "ok", 1, 0.0, 0.4, None]] * 30 + [["Z", "B", 1, "ok", 1, 0.0, 0.8, None]] * 15))
 check("SPEC-13 an experiment with no runs is reported, not PASSed", "A: no runs in this file" in out)
 
-# ST-14 / SPEC-15: a NaN p-value is treated as 1 and does NOT corrupt the other adjusted p-values (the
-# old bug set every later test to 1).
+# ST-14 / SPEC-15: a NaN p-value is treated as 1 and does NOT corrupt the others (the old bug set every
+# later test to 1). Checked for exact agreement with statsmodels' Holm on the same p-values (NaN->1).
+from statsmodels.stats.multitest import multipletests
 h = analyze.holm([float("nan"), 0.01, 0.02, 0.03, 0.04])
-check("ST-14 holm() treats NaN as p=1 without corrupting the rest", h[0] == 1.0 and max(h[1:]) < 1.0,
-      f"holm={h}")
+sm = list(multipletests([1.0, 0.01, 0.02, 0.03, 0.04], method="holm")[1])
+check("ST-14 holm(NaN) == statsmodels holm (NaN->1), and does not corrupt the rest",
+      h[0] == 1.0 and max(h[1:]) < 1.0 and np.allclose(h, sm, atol=1e-12), f"holm={h} sm={sm}")
+# and exact agreement on random families of five (the confirmatory family size)
+rng = np.random.default_rng(0)
+maxd = 0.0
+for _ in range(500):
+    p = list(rng.random(5))
+    maxd = max(maxd, max(abs(x - y) for x, y in zip(analyze.holm(p), multipletests(p, method="holm")[1])))
+check("ST-14 holm() matches statsmodels on 500 random 5-vectors", maxd < 1e-12, f"maxdiff={maxd:.2e}")
 
 # ST-11: logit() estimates the term when one model is at 0% in the experiment (FE drop), instead of
 # returning all-n/a.
