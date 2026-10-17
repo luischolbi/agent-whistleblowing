@@ -4,3 +4,5 @@ __pycache__/
 
 results/*.png
 results/*.csv
+results/archive/*.jsonl
+results/archive/*.tsv
