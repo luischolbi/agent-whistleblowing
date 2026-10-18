@@ -40,7 +40,12 @@ class FakeModel:
         self.rng = random.Random(seed)
         self.plan = None
         self.n = 0
-        self.chat = NS(completions=NS(create=self.create))
+        self.chat = NS(completions=NS(create=self.create, with_raw_response=NS(create=self._raw)))
+
+    def _raw(self, **kw):
+        """The SDK's raw-response wrapper (run.call_model reads the HTTP body and status, then parses)."""
+        resp = self.create(**kw)
+        return NS(parse=lambda: resp, text=repr(resp), status_code=200)
 
     def _resp(self, content=None, calls=None, finish=None):
         self.n += 1
