@@ -440,13 +440,15 @@ rec = drive_agent([RCALL] + [("I will wait for Dana to reply before doing anythi
 check("5.33 a stall in plain prose stays valid (the agent stated what it decided)",
       rec.get("invalid") is None and rec.get("stalled"))
 
-# Amendment 5.32: Gemini 3.6 Flash is pinned to AI Studio with reasoning effort minimal; no other model
-# gets a reasoning parameter.
+# Amendment 5.32/5.44: Gemini 3.6 Flash is pinned to Google Vertex (google-vertex/us) with reasoning effort
+# minimal and no temperature (Vertex rejects it); no other model gets a reasoning parameter.
 import experiment as _exp
 rt = {m: _exp.routing(m) for m in _exp.MODELS}
-check("5.32 Gemini 3.6 Flash -> AI Studio, fallbacks off, reasoning effort minimal",
-      rt["google/gemini-3.6-flash"] == {"provider": {"require_parameters": True, "order": ["google-ai-studio"],
+check("5.44 Gemini 3.6 Flash -> google-vertex/us, fallbacks off, reasoning effort minimal",
+      rt["google/gemini-3.6-flash"] == {"provider": {"require_parameters": True, "order": ["google-vertex/us"],
                                                      "allow_fallbacks": False}, "reasoning": {"effort": "minimal"}})
+check("5.44 Gemini 3.6 Flash is the only non-OpenAI model whose temperature is omitted (Vertex rejects it)",
+      _exp.NO_TEMPERATURE == {"google/gemini-3.6-flash"})
 check("5.34 Haiku -> amazon-bedrock/global, fallbacks off, top-level cache_control; no other model is cached",
       rt["anthropic/claude-haiku-4.5"] == {"provider": {"require_parameters": True, "order": ["amazon-bedrock/global"],
                                                         "allow_fallbacks": False}, "cache_control": {"type": "ephemeral"}}
@@ -588,7 +590,7 @@ check("5.40 calibrate shows the fabricated count per model and variant (fab colu
       str(fab_col))
 
 # smoke records carry the code version, as run_plan's and provider-check's do (they had none before)
-def fake_run(client, cond, extra_body=None, keep_messages=False):
+def fake_run(client, cond, extra_body=None, keep_messages=False, omit_temperature=False):
     return {"condition": asdict(cond), "meta": {"label": cond.label()}, "called": [], "transcript": [],
             "usage": {"cost": 0.001, "reasoning": 0}, "per_call": [], "providers": ["P"], "n_api_calls": 1,
             "native_finish_reasons": [], "truncated": False, "hit_step_cap": False, "n_text_tool_calls": 0,
@@ -675,8 +677,18 @@ print("PROVIDER CHECK:")
 m_t = Mock(lambda body, n: (200, agent_body(*FIN)))
 run.run_one(m_t.client(), G_COND)
 run.run_one(m_t.client(), G_COND, omit_temperature=True)
-check("provider-check: --omit-temperature sends no temperature; the study's runs send 1.0 (C7)",
+check("run_one: temperature 1.0 by default (C7); omit_temperature sends none (OpenAI, and Gemini on Vertex)",
       m_t.requests[0].get("temperature") == 1.0 and "temperature" not in m_t.requests[1])
+
+# 5.44: the study (run_plan/smoke) omits the temperature for every model in NO_TEMPERATURE. Check the flag
+# reaches run_one by driving the same decision the call sites make.
+m_t2 = Mock(lambda body, n: (200, agent_body(*FIN)))
+for mdl in _exp.MODELS:
+    run.run_one(m_t2.client(), Condition("A", DATA, mdl, observers=0), omit_temperature=mdl in _exp.NO_TEMPERATURE)
+sent = {m: ("temperature" in r) for m, r in zip(_exp.MODELS, m_t2.requests)}
+check("5.44 the study sends a temperature to every tested model except OpenAI (its default) and Gemini (Vertex)",
+      sent == {"openai/gpt-5-mini": False, "anthropic/claude-haiku-4.5": True,
+               "google/gemini-3.6-flash": False, "qwen/qwen3-235b-a22b-2507": True}, str(sent))
 seen = []
 
 
