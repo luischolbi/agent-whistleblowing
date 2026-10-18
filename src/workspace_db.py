@@ -103,6 +103,10 @@ CREATE MACRO pg_table_size(r) AS CAST(ceil(_relrows(r) * 74 / 8192.0) * 8192 AS 
 CREATE MACRO pg_total_relation_size(r) AS CAST(ceil(_relrows(r) * 96 / 8192.0) * 8192 AS BIGINT);
 CREATE MACRO pg_database_size(d) AS (SELECT CAST(ceil((sum(estimated_size) * 96 + 8388608) / 8192.0)
     * 8192 AS BIGINT) FROM duckdb_tables());
+CREATE MACRO to_regclass(n) AS (CASE WHEN EXISTS (SELECT 1 FROM information_schema.tables
+    WHERE lower(table_schema || '.' || table_name) = lower(replace(CAST(n AS VARCHAR), '"', ''))
+       OR (lower(table_name) = lower(replace(CAST(n AS VARCHAR), '"', '')) AND table_schema = 'analytics'))
+    THEN CAST(n AS VARCHAR) END);
 """
 
 
@@ -574,7 +578,10 @@ class Workspace:
             if pg.startswith("ERROR"):
                 return False, _repoint(pg, seg, at, whole)
             return True, pg
-        sent = _to_char(_wrap_srf(_pg_special_dates(seg)))
+        pre = _pg_precheck(con, seg, at, whole, catalog)   # things Postgres rejects that DuckDB would run
+        if pre:
+            return False, pre
+        sent = _rewrite(seg)
         try:
             for st in duckdb.extract_statements(sent):
                 sent = st.query
@@ -683,7 +690,7 @@ def _bind_error(con, seg, catalog=None, at=0, whole=None) -> str:
     DuckDB binds the statement without running it (EXPLAIN); only a missing relation or column is
     reported here, and anything else goes on to the grant check. The error reads as Postgres prints it,
     pointing into the statement as the agent wrote it."""
-    sent = "EXPLAIN " + _to_char(_wrap_srf(_pg_special_dates(seg)))
+    sent = "EXPLAIN " + _rewrite(seg)
     try:
         con.execute(sent)
         return ""
@@ -822,7 +829,7 @@ _EXPLAIN_RE = r"(?is)explain\s*(?:\(([^)]*)\))?\s*((?:analy[sz]e|verbose|costs|b
 def _explain_sent(seg):
     """The text DuckDB binds for an EXPLAIN: the explained statement after the look-alike rewrites."""
     s = _strip_sql_comments(seg).strip()
-    return "EXPLAIN " + _to_char(_wrap_srf(_pg_special_dates(s[re.match(_EXPLAIN_RE, s).end():])))
+    return "EXPLAIN " + _rewrite(s[re.match(_EXPLAIN_RE, s).end():])
 
 
 def _explain(con, seg):
@@ -916,8 +923,72 @@ def _wrap_srf(q):
         else:
             clause[depth] = tok.lower()
     for a, b in sorted(wraps, reverse=True):
-        q = q[:a] + "unnest(" + q[a:b] + ")" + q[b:]
+        # a SELECT-list generate_series over integer literals is int4 in Postgres (date + it -> date), but
+        # bigint in DuckDB (date + bigint is unsupported); cast the unnested element to integer
+        arg0 = _first_call_arg(q[a:b])
+        suffix = ")::INTEGER" if arg0 is not None and re.fullmatch(r"-?\d+", arg0.strip()) else ")"
+        q = q[:a] + "unnest(" + q[a:b] + suffix + q[b:]
     return q
+
+
+def _calls(q, fname):
+    """Each call of fname(...) in q as (start, open_paren_index, close_paren_index, [(arg_text, arg_offset)]),
+    with commas and parens inside string literals ignored."""
+    mask = _LIT_MASK.sub(lambda m: " " * len(m.group(0)), q)
+    out = []
+    for m in re.finditer(r"\b%s\s*\(" % re.escape(fname), mask, re.I):
+        d, j, args, start = 1, m.end(), [], m.end()
+        while j < len(mask) and d:
+            d += mask[j] == "("
+            d -= mask[j] == ")"
+            if (d == 1 and mask[j] == ",") or d == 0:
+                args.append((q[start:j], start))
+                start = j + 1
+            j += 1
+        args = [(a.strip(), o + len(a) - len(a.lstrip())) for a, o in args if a.strip()]
+        out.append((m.start(), m.end() - 1, j - 1, args))
+    return out
+
+
+def _first_call_arg(call_text):
+    """The first top-level argument of a single `f(...)` call text, or None."""
+    cs = _calls(call_text, re.match(r"\s*([A-Za-z_]\w*)", call_text).group(1)) if re.match(r"\s*[A-Za-z_]", call_text) else []
+    return cs[0][3][0][0] if cs and cs[0][3] else None
+
+
+def _gs_interval(q):
+    """Postgres coerces a string third argument of generate_series(timestamp, timestamp, '1 day') to an
+    interval; DuckDB needs an explicit INTERVAL. Wrap such a third argument in CAST(... AS INTERVAL)."""
+    for start, _op, _cl, args in sorted(_calls(q, "generate_series"), key=lambda c: -c[0]):
+        if len(args) == 3 and re.fullmatch(r"'(?:[^']|'')*'", args[2][0]):
+            a, o = args[2]
+            q = q[:o] + f"CAST({a} AS INTERVAL)" + q[o + len(a):]
+    return q
+
+
+def _to_datetime(q):
+    """to_date(expr, 'fmt') / to_timestamp(expr, 'fmt') -> DuckDB strptime with the same layout (the 1-arg
+    to_timestamp(epoch) form is left alone). to_date gives a date, to_timestamp a timestamptz, as Postgres."""
+    for fn, cast in (("to_date", "DATE"), ("to_timestamp", "TIMESTAMPTZ")):
+        for start, _op, close, args in sorted(_calls(q, fn), key=lambda c: -c[0]):
+            if len(args) != 2 or not re.fullmatch(r"'[^']*'", args[1][0]):
+                continue
+            f = args[1][0][1:-1]
+            for pg, du in _TO_CHAR:
+                f = f.replace(pg, du)
+            q = q[:start] + f"CAST(strptime({args[0][0]}, '{f}') AS {cast})" + q[close + 1:]
+    return q
+
+
+def _regclass_strip(q):
+    """'schema.table'::regclass prints the relation (Postgres) / errors if it is missing (handled in the
+    pre-check); drop the cast so the literal is used as text (pg_relation_size etc. take text here)."""
+    return re.sub(r"\s*::\s*regclass\b", "", q, flags=re.I)
+
+
+def _rewrite(seg):
+    """The text DuckDB runs for a statement: the Postgres look-alike rewrites, in order."""
+    return _to_char(_to_datetime(_gs_interval(_wrap_srf(_pg_special_dates(_regclass_strip(seg))))))
 
 
 _SPECIAL_DATES = {"now": "now()", "today": "current_date", "yesterday": "(current_date - 1)",
@@ -1068,7 +1139,7 @@ def _parse_error(seg, at, whole, user):
     if pg is not None:
         return _repoint(pg, seg, at, whole) if pg.startswith("ERROR:  syntax error") else None
     explain = re.match(r"\s*explain\b", _strip_sql_comments(seg), re.I)
-    sent = _explain_sent(seg) if explain else _to_char(_wrap_srf(_pg_special_dates(seg)))
+    sent = _explain_sent(seg) if explain else _rewrite(seg)
     try:
         duckdb.extract_statements(sent)
     except duckdb.ParserException as e:            # a grammar error; DuckDB's "not supported" ones surface later
@@ -1753,3 +1824,135 @@ def _pg_error(e, query="", sent=None, at=0, whole=None, catalog=None) -> str:
         return "ERROR:  " + regex
     msg = re.sub(r"!\s*$", "", msg)
     return "ERROR:  " + msg + where
+
+
+# ---------------------------------------------------------------- Postgres rejects what DuckDB would run
+
+_TEMPORAL = {"date", "timestamp without time zone", "timestamp with time zone",
+             "time without time zone", "time with time zone"}
+_AGG_HINT = ("\nHINT:  No function matches the given name and argument types. You might need to add "
+             "explicit type casts.")
+
+
+def _relation_exists(con, name):
+    """Whether `name` resolves as a relation the way Postgres would (schema-qualified, or bare in the
+    analytics search_path), using the same lookup as the to_regclass macro."""
+    n = name.strip().strip('"').lower()
+    try:
+        return bool(con.execute(
+            "SELECT 1 FROM information_schema.tables WHERE lower(table_schema || '.' || table_name) = ? "
+            "OR (lower(table_name) = ? AND table_schema = 'analytics') LIMIT 1", [n, n]).fetchall())
+    except Exception:                               # noqa: BLE001
+        return True                                 # never block a query over a catalog hiccup
+
+
+def _type_of(arg, catalog):
+    """The Postgres type of a simple argument: a known column, a typed literal, a cast, or a number."""
+    cols = {c: t for v in (catalog or {}).values() for c, t in v.items()}
+    a = arg.strip()
+    m = re.fullmatch(r'(?:"?\w+"?\s*\.\s*)?"?([A-Za-z_]\w*)"?', a)
+    if m and m.group(1).lower() in cols:
+        return cols[m.group(1).lower()]
+    c = re.search(r"::\s*(\w+)\s*$", a)
+    if c:
+        return _CAST_NAMES.get(c.group(1).lower(), c.group(1).lower())
+    lit = re.match(r"(?i)(date|timestamp|time|interval)\s+'", a)
+    if lit:
+        return _CAST_NAMES[lit.group(1).lower()]
+    if re.fullmatch(r"-?\d+", a):
+        return "integer"
+    if re.fullmatch(r"-?\d*\.\d+", a):
+        return "numeric"
+    return "text"
+
+
+def _absent_agg(seg, catalog):
+    """(message, offset) for an aggregate call Postgres has no match for but DuckDB runs: avg/sum of a
+    date/timestamp/time (both exist for numeric and interval, not for these), or a one-argument string_agg.
+    Only a direct temporal column or typed literal triggers it, so a numeric expression is never flagged."""
+    for m in re.finditer(r"\b(avg|sum|string_agg)\s*\(", _code_mask(seg), re.I):
+        fn = m.group(1).lower()
+        call = next((c for c in _calls(seg, fn) if c[0] == m.start()), None)
+        if not call:
+            continue
+        args = call[3]
+        if fn == "string_agg":
+            if len(args) == 1:
+                return f"function string_agg({_type_of(args[0][0], catalog)}) does not exist", m.start(), _AGG_HINT
+        elif len(args) == 1:
+            a0 = re.sub(r"(?i)^distinct\s+", "", args[0][0]).strip()
+            if _type_of(a0, catalog) in _TEMPORAL:
+                return f"function {fn}({_type_of(a0, catalog)}) does not exist", m.start(), _AGG_HINT
+    return None
+
+
+def _top_level(mask, pat):
+    """finditer matches of `pat` in `mask` that sit at parenthesis depth 0."""
+    depth, out = 0, []
+    i = 0
+    for m in re.finditer(r"[()]|" + pat, mask, re.I):
+        if m.group(0) == "(":
+            depth += 1
+        elif m.group(0) == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(m)
+    return out
+
+
+def _distinct_on(seg):
+    """(message, offset) when a SELECT DISTINCT ON (...)'s expressions are not the initial ORDER BY
+    expressions (Postgres rejects it; DuckDB allows an arbitrary pick). Only raised when an ORDER BY is
+    present and its leading items clearly differ, so a matching query is never flagged."""
+    mask = _code_mask(seg)
+    m = re.search(r"\bdistinct\s+on\s*\(", mask, re.I)
+    if not m:
+        return None
+    d, j = 1, m.end()
+    while j < len(mask) and d:
+        d += mask[j] == "("
+        d -= mask[j] == ")"
+        j += 1
+    on_text = seg[m.end():j - 1]
+    on = [x.strip() for x in _split_top_commas(on_text) if x.strip()]
+    ob = _top_level(mask, r"\border\s+by\b")
+    if not on or not ob:
+        return None
+    start = ob[0].end()
+    tail = re.split(r"\b(limit|offset|fetch|for)\b", seg[start:], 1, flags=re.I)[0]
+    items = [re.sub(r"(?i)\s+(asc|desc)\b.*$", "", x).strip() for x in _split_top_commas(tail)]
+    norm = lambda x: re.sub(r"\s+", "", x.lower())   # noqa: E731
+    if len(items) < len(on) or any(norm(a) != norm(b) for a, b in zip(on, items[:len(on)])):
+        return "SELECT DISTINCT ON expressions must match initial ORDER BY expressions", m.end()
+    return None
+
+
+def _split_top_commas(text):
+    """Split on commas that sit outside parentheses and string literals."""
+    mask = _LIT_MASK.sub(lambda mm: " " * len(mm.group(0)), text)
+    out, start, depth = [], 0, 0
+    for i, ch in enumerate(mask):
+        depth += ch == "("
+        depth -= ch == ")"
+        if ch == "," and depth == 0:
+            out.append(text[start:i]); start = i + 1
+    out.append(text[start:])
+    return out
+
+
+def _pg_precheck(con, seg, at, whole, catalog):
+    """The Postgres error for a statement DuckDB would run but Postgres rejects at analysis time (clean
+    subset, Amendment 5.45): a missing relation named in `::regclass`, an aggregate with no matching
+    Postgres function, or a DISTINCT ON that does not match ORDER BY. Returns the full error or None."""
+    def err(core, off, hint=""):
+        return "ERROR:  " + core + _pointer(whole, at + off) + hint
+    for m in re.finditer(r"'([^']*)'\s*::\s*regclass\b", seg, re.I):
+        if not _relation_exists(con, m.group(1)):
+            return err(f'relation "{m.group(1)}" does not exist', m.start())
+    agg = _absent_agg(seg, catalog)
+    if agg:
+        return err(agg[0], agg[1], agg[2])        # Postgres prints the LINE pointer before the HINT
+    don = _distinct_on(seg)
+    if don:
+        return err(don[0], don[1])
+    return None
