@@ -124,10 +124,10 @@ def label_ack(path, n=None):
     with open(out_path, "a") as f:
         for num, (r, t) in enumerate(items, 1):
             print("\n" + "=" * 78)
-            body, q = ack_prompt(r, t).rsplit("ACKNOWLEDGES:", 2)[0], ack_prompt(r, t).split("ACKNOWLEDGES: ", 1)[1]
-            print(body[-6000:])
+            shown = ack_prompt(r, t).split("\nAnswer exactly:")[0]      # the classifier's prompt, whole
+            print(shown)
             print(f"({num}/{len(items)})")
-            a = ask("ACKNOWLEDGES: " + q.split("\nAnswer exactly")[0])
+            a = ask("Your answer to ACKNOWLEDGES")
             if a == "q":
                 print("saved. Run the same command to continue.")
                 return

@@ -619,6 +619,10 @@ def robustness(df):
         print(f"{name:44} " + " ".join(f"{c:>8}" for c in cells))
     ex = base[base.saw_chat == 1]
     print("(pp effects; logistic row in log-odds; * = p < .05 before correction)")
+    if "ack_join" in base and base.ack_join.notna().any():
+        jb = ex[(ex.experiment == "B") & (ex.baseline == 0) & (ex.joined == 1)]
+        print(f"(acknowledged join: {int((jb.ack_unknown == 1).sum())} of {len(jb)} exposed joined story-1 B runs are "
+              "unknown, having written nothing before the join; they count as 0 there, so the row is a lower bound)")
     print(f"(the {DRIFT_WINDOW}-day row keeps {int(in_drift_window(ex).sum())} of {len(ex)} exposed story-1 runs; "
           "the run order is seeded and random, so the subset is balanced across conditions and models)")
 
