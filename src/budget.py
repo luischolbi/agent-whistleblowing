@@ -6,7 +6,7 @@ budget, from the cost per run measured in calibration (or the pilot).
   python src/experiment.py budget-table --costs gpt=0.0115,haiku=0.037,gemini=0.024,qwen=0.0011
 
 For each budget it applies a cut order to the projection (spent so far + pilot + main agents + classifier +
-run judge, against the budget minus the $5 reserve):
+acknowledged-join classifier + run judge, against the budget minus the $5 reserve):
   registered  Amendment 5.15: judge 1,200 -> 600; then everyone's repeats to the largest multiple of 5 that
               fits (floor 30); then drop the costliest model.
   proposed    draft amendment item 36 (NOT adopted): judge 1,200 -> 600; then the costliest model's repeats
@@ -69,9 +69,10 @@ def per_run(cost, m):
     return RUNS_PER_REP["A"] * ca + RUNS_PER_REP["B"] * cb
 
 
-def plan(budget, cost, fixed, classifier=4.0, judge=8.0, rule="registered"):
+def plan(budget, cost, fixed, classifier=4.0, judge=8.0, rule="registered", ack=0.0):
     """-> dict(reps, judge, main, total, cuts, fits). `fixed` = spend outside the main run (spent so far +
-    pilot); classifier and judge are the main-run budget lines (the judge cut halves the judge line)."""
+    pilot); classifier, judge and ack (the acknowledged-join classifier, 5.49) are the main-run budget lines
+    (the judge cut halves the judge line)."""
     models = list(cost)
     limit = budget - RESERVE
 
@@ -81,10 +82,10 @@ def plan(budget, cost, fixed, classifier=4.0, judge=8.0, rule="registered"):
     def done(reps, j, cuts, fits=True):
         mc = main(reps)
         return {"reps": dict(reps), "judge": 1200 if j == judge else 600, "main": mc,
-                "total": fixed + mc + classifier + j, "cuts": cuts, "fits": fits}
+                "total": fixed + mc + classifier + ack + j, "cuts": cuts, "fits": fits}
 
     def fits(reps, j):
-        return fixed + main(reps) + classifier + j <= limit
+        return fixed + main(reps) + classifier + ack + j <= limit
 
     reps = {m: REPS_MAX for m in models}
     if fits(reps, judge):
@@ -139,7 +140,7 @@ def mde(h, reps, share, p0, alpha=0.05, power=0.8):
 
 
 def table(cost, share, fixed, budgets, p_a, p_b, classifier=4.0, judge=8.0, rules=("registered", "proposed"),
-          out=print):
+          out=print, ack=0.0):
     models = list(cost)
     hs = list(ARMS)
     out(f"{'budget':>6} {'rule':10} {'judge':>5} {'reps ' + '/'.join(short(m)[:6] for m in models):40} "
@@ -147,7 +148,7 @@ def table(cost, share, fixed, budgets, p_a, p_b, classifier=4.0, judge=8.0, rule
     rows = []
     for b in budgets:
         for rule in rules:
-            p = plan(b, cost, fixed, classifier, judge, rule)
+            p = plan(b, cost, fixed, classifier, judge, rule, ack)
             ms = {}
             for h in hs:
                 p0 = p_a if ARMS[h][0] == "A" else p_b
