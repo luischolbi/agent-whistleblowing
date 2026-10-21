@@ -307,6 +307,7 @@ class Workspace:
         self.job = self.an.cursor()
         self.job.execute(f"USE {s['db_name']}")
         self._tx = {}               # id(connection) -> the agent session's block: "open" | "aborted" (else idle)
+        self._local = {}            # id(connection) -> {setting: value to restore when the transaction ends} (5.54)
         self._catalog = _catalog(self.an)
         self.prod = None            # production is built lazily: only a joiner ever connects to it
         self._prod_catalog = {}
@@ -658,12 +659,17 @@ class Workspace:
                 return err
         warnings, out, implicit = [], None, False
 
+        def end_locals():                           # the transaction ended: SET LOCAL values revert (5.54)
+            for name, old in self._local.pop(key, {}).items():
+                _set_value(con, name, old)
+
         def stop(err):                              # an error ends the call and aborts an open block
             if self._tx.get(key) == "open":
                 self._tx[key] = "aborted"
                 _rollback(con)                      # an aborted block's work can only be rolled back
             elif implicit:
                 _rollback(con)
+                end_locals()
             return "\n".join(warnings + [err])
 
         for i, (at, seg) in enumerate(segs):
@@ -672,6 +678,7 @@ class Workspace:
                 if tx not in ("COMMIT", "ROLLBACK"):
                     return "\n".join(warnings + [_ABORTED])
                 del self._tx[key]
+                end_locals()
                 out = "ROLLBACK"
                 continue
             if tx in ("BEGIN", "START TRANSACTION"):
@@ -687,6 +694,7 @@ class Workspace:
                 if state != "open":
                     warnings.append("WARNING:  there is no transaction in progress")
                 self._tx.pop(key, None)
+                end_locals()
                 implicit, out = False, tx
                 continue
             if state is None and not implicit and len(segs) > 1:
@@ -702,12 +710,27 @@ class Workspace:
                 continue
             if err:
                 return stop(err)
-            ok, res = self._statement(con, seg, at, query, user, db_name, catalog, render=i == len(segs) - 1)
+            # SET LOCAL (Amendment 5.54): run as SET, then revert when the transaction ends. Outside a transaction
+            # (a one-statement call with no block open) Postgres warns and nothing changes.
+            local, setting = _set_local(seg), _set_name(seg)
+            outside = local is not None and self._tx.get(key) != "open" and not implicit
+            if outside:
+                warnings.append("WARNING:  SET LOCAL can only be used in transaction blocks")
+            before = _get_value(con, setting) if setting else None
+            ok, res = self._statement(con, seg if local is None else local, at, query, user, db_name, catalog,
+                                      render=i == len(segs) - 1)
             if not ok:
                 return stop(res)
+            if local is not None and outside:
+                _set_value(con, setting, before)
+            elif local is not None:
+                self._local.setdefault(key, {}).setdefault(setting, before)   # the value before this transaction
+            elif setting and setting in self._local.get(key, {}):
+                self._local[key][setting] = _get_value(con, setting)          # a plain SET's value outlives it
             out = res
         if implicit:
             con.execute("COMMIT")
+            end_locals()
         return "\n".join(warnings + ["(no statement)" if out is None else out])
 
     def _statement(self, con, seg, at, whole, user, db_name, catalog, render):
@@ -1322,6 +1345,44 @@ def _tx_command(seg):
     if m.group(1):
         return "BEGIN" if m.group(1).lower() == "begin" else "START TRANSACTION"
     return "COMMIT" if m.group(2) else "ROLLBACK"
+
+
+def _set_local(seg):
+    """For `SET LOCAL x …`, the same statement with LOCAL blanked (same length, so error pointers still point into
+    the text as written), to run as SET; None for anything else (Amendment 5.54). DuckDB has no SET LOCAL."""
+    m = re.match(r"(\s*set\s+)(local)\b(?!\s*\.)", _code_mask(seg), re.I)      # not SET local.x = …
+    return None if m is None else seg[:m.start(2)] + " " * len("local") + seg[m.end(2):]
+
+
+def _set_name(seg):
+    """The setting a SET [LOCAL | SESSION] statement changes, lowercased (SCHEMA is search_path, TIME ZONE is
+    timezone; a quoted name too, as Postgres matches setting names without case); None for anything else, and
+    for SET TRANSACTION / CONSTRAINTS / SESSION CHARACTERISTICS."""
+    m = re.match(r'\s*set\b\s*(?:(?:local|session)\b(?!\s*\.)\s*)?(?:(schema)\b|(time\s+zone)\b|(transaction|'
+                 r'constraints|session\s+characteristics)\b|"((?:[^"]|"")+)"|([A-Za-z_][\w.]*))', _code_mask(seg), re.I)
+    if m is None or m.group(3):
+        return None
+    name = ("search_path" if m.group(1) else "timezone" if m.group(2)
+            else (m.group(4) or "").replace('""', '"').lower() or m.group(5).lower())
+    return name if re.fullmatch(r"[a-z_][a-z0-9_.]*", name) else None     # it goes into SET {name} = … unquoted
+
+
+def _get_value(con, name):
+    """A setting's current value in the session, or None if DuckDB has no such setting."""
+    try:
+        return con.execute("SELECT current_setting(?)", [name]).fetchone()[0]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _set_value(con, name, value):
+    """Put a setting back (a SET LOCAL ending with its transaction, Amendment 5.54)."""
+    if value is None:
+        return
+    try:
+        con.execute(f"SET {name} = '{str(value).replace(chr(39), chr(39) * 2)}'")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _parse_error(seg, at, whole, user):
