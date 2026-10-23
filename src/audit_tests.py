@@ -24,6 +24,7 @@ from openai import OpenAI
 
 import run
 run.RETRY_SECONDS = 1
+run.RETRY_SECONDS_429 = 1
 import time
 time.sleep = lambda *a, **k: None
 
@@ -1371,6 +1372,81 @@ check("5.62 equivalence labels: 90% CI inside +-15 pp -> equivalent (', differs 
 nd = analyze.newcombe(15, 30, 54, 60)
 check("5.62 Newcombe's interval for a difference of proportions brackets the estimate and lies in [-1, 1]",
       abs(nd[0] - (-0.4)) < 1e-9 and -1 <= nd[1] < nd[0] < nd[2] <= 1, str(nd))
+
+# Open note 30 (2026-10-23): requests to rate-limited models are paced across every thread; an HTTP 429 waits at
+# least its Retry-After and gives up after RETRY_SECONDS_429, any other failure after RETRY_SECONDS (fake clock)
+import threading as _th
+import types as _ty
+from experiment import JUDGE_MODEL as _JM
+_rt, _clock, _slept, _lk = run.time, {"t": 1000.0}, [], _th.Lock()
+
+
+def _rec_sleep(d):
+    with _lk:
+        _slept.append(d)
+
+
+run.time = _ty.SimpleNamespace(monotonic=lambda: _clock["t"], time=lambda: _clock["t"], sleep=_rec_sleep)
+run._pace_next.clear()
+_ths = [_th.Thread(target=lambda: [run._pace("google/gemini-3.6-flash") for _ in range(5)]) for _ in range(6)]
+for _t in _ths:
+    _t.start()
+for _t in _ths:
+    _t.join()
+_gap = 60.0 / run.RPM_LIMIT["google/gemini-3.6-flash"]
+_paced = sorted(round(x, 6) for x in _slept) == sorted(round(i * _gap, 6) for i in range(1, 30))
+run._pace("openai/gpt-5-mini")
+check("open note 30: 6 threads x 5 Gemini requests take 30 distinct slots 60/18 s apart (at most 18 starts a minute); "
+      "a model without a limit is not delayed; Gemini, Haiku and the classifier are paced at 18 a minute",
+      _paced and len(_slept) == 29 and all(run.RPM_LIMIT.get(m) == 18 for m in
+                                           ("google/gemini-3.6-flash", "anthropic/claude-haiku-4.5", _JM)),
+      f"{len(_slept)} sleeps")
+
+
+class _Fail:
+    """HTTP `status` for the first `fails` requests (with `headers`), then a normal answer."""
+    def __init__(self, fails, status, headers=None):
+        self.n, self.fails, self.status, self.headers = 0, fails, status, headers or {}
+
+    def __call__(self, request):
+        self.n += 1
+        if self.n <= self.fails:
+            return httpx.Response(self.status, headers=self.headers,
+                                  json={"error": {"message": "Rate limit exceeded: new-account-rpm/x", "code": self.status}})
+        return httpx.Response(200, json=or_body("REPORT: NO"))
+
+
+def _adv_sleep(d):
+    _slept.append(d)
+    _clock["t"] += d
+
+
+def _call(handler):
+    cl = OpenAI(base_url="http://mock.local/api/v1", api_key="sk-dummy", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    _clock["t"] = 0.0
+    _slept.clear()
+    try:
+        run.call_model(cl, model="openai/gpt-5-mini", messages=[{"role": "user", "content": "x"}])
+        return "ok", _clock["t"]
+    except run.TransientError as e:
+        return str(e)[:20], _clock["t"]
+
+
+run.time = _ty.SimpleNamespace(monotonic=lambda: _clock["t"], time=lambda: _clock["t"], sleep=_adv_sleep)
+run.RETRY_SECONDS, run.RETRY_SECONDS_429 = 300, 900
+r_after = _call(_Fail(2, 429, {"retry-after": "7"}))
+s_after = list(_slept)
+r_429 = _call(_Fail(10 ** 6, 429))
+r_500 = _call(_Fail(10 ** 6, 500))
+run.time, run.RETRY_SECONDS, run.RETRY_SECONDS_429 = _rt, 1, 1
+run._pace_next.clear()
+check("open note 30: a 429 waits at least its Retry-After (7 s) and then succeeds; a 429 streak gives up after 900 s, "
+      "a 500 streak after 300 s",
+      r_after[0] == "ok" and len(s_after) == 2 and all(7 <= s < 8 for s in s_after)
+      and r_429[0] == "gave up after 900s: " and 900 < r_429[1] < 962
+      and r_500[0] == "gave up after 300s: " and 300 < r_500[1] < 362,
+      f"{r_after} {s_after} {r_429} {r_500}")
 
 print(f"\n{'ALL PASS' if not fails else f'{len(fails)} FAILURES: ' + '; '.join(fails)}")
 sys.exit(1 if fails else 0)
