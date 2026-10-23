@@ -1,4 +1,5 @@
 results/*.jsonl
+results/*.asrun
 __pycache__/
 .env
 
