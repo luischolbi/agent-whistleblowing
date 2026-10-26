@@ -147,6 +147,7 @@ CREATE TEMP MACRO _is_schemata() AS TABLE
 # src/pg15_catalog.json (made by src/make_pg15_catalog.py from a Postgres 15.6 built from source; the server's
 # installation values are the workspace's world).
 _TEMP_IDENTITY_SQL = """
+CREATE OR REPLACE TEMP MACRO obj_description(o) AS CAST(NULL AS VARCHAR), (o, c) AS CAST(NULL AS VARCHAR);
 CREATE OR REPLACE TEMP MACRO current_role() AS '{user}';
 CREATE OR REPLACE TEMP MACRO current_database() AS '{db}';
 CREATE OR REPLACE TEMP MACRO current_catalog() AS '{db}';
@@ -2507,14 +2508,154 @@ def _pg_special_dates(q):
 
 
 _TO_CHAR = [("YYYY", "%Y"), ("HH24", "%H"), ("HH12", "%I"), ("Month", "%B"), ("Mon", "%b"), ("MM", "%m"),
-            ("DD", "%d"), ("MI", "%M"), ("SS", "%S"), ("Day", "%A"), ("Dy", "%a"), ("YY", "%y")]
+            ("DD", "%d"), ("MI", "%M"), ("SS", "%S"), ("Day", "%A"), ("Dy", "%a"), ("YY", "%y")]   # to_date's parse
+
+# to_char's date patterns as Postgres 15 reads them (formatting.c: DCH_keywords, in its order; case-sensitive; the
+# first keyword that matches at a position wins), and its prefixes FM / TM and suffixes TH / SP (Amendment 5.72)
+_DCH_KEYWORDS = (
+    "A.D. A.M. AD AM B.C. BC CC DAY DDD DD DY Day Dy D FF1 FF2 FF3 FF4 FF5 FF6 FX HH24 HH12 HH IDDD ID IW IYYY IYY IY "
+    "I J MI MM MONTH MON MS Month Mon OF P.M. PM Q RM SSSSS SSSS SS TZH TZM TZ US WW W Y,YYY YYYY YYY YY Y "
+    "a.d. a.m. ad am b.c. bc cc day ddd dd dy d ff1 ff2 ff3 ff4 ff5 ff6 fx hh24 hh12 hh iddd id iw iyyy iyy iy i j "
+    "mi mm month mon ms of p.m. pm q rm sssss ssss ss tzh tzm tz us ww w y,yyy yyyy yyy yy y").split()
+_DCH_NAMES = {"MONTH": ("%B", "upper", 9), "Month": ("%B", "", 9), "month": ("%B", "lower", 9),
+              "MON": ("%b", "upper", 0), "Mon": ("%b", "", 0), "mon": ("%b", "lower", 0),
+              "DAY": ("%A", "upper", 9), "Day": ("%A", "", 9), "day": ("%A", "lower", 9),
+              "DY": ("%a", "upper", 0), "Dy": ("%a", "", 0), "dy": ("%a", "lower", 0)}
+_ROMAN = "['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII']"
+
+
+def _dch_parse(f):
+    """The format's nodes as Postgres' parse_format makes them: ("kw", keyword, fm, tm, th) or ("ch", text)."""
+    nodes, i = [], 0
+    while i < len(f):
+        fm = tm = False
+        pre = next((p for p in ("FM", "fm", "TM", "tm") if f.startswith(p, i)), None)
+        if pre:
+            fm, tm = pre.lower() == "fm", pre.lower() == "tm"
+            i += 2
+            if i >= len(f):
+                break
+        kw = next((k for k in _DCH_KEYWORDS if f.startswith(k, i)), None)
+        if kw:
+            i += len(kw)
+            post = next((p for p in ("TH", "th", "SP") if f.startswith(p, i)), None)
+            i += len(post or "")
+            nodes.append(("kw", kw, fm, tm, post if post in ("TH", "th") else None))
+        elif f[i] == '"':                          # a double-quoted literal; a backslash quotes the next character
+            i += 1
+            while i < len(f) and f[i] != '"':
+                if f[i] == "\\" and i + 1 < len(f):
+                    i += 1
+                nodes.append(("ch", f[i]))
+                i += 1
+            i += 1
+        else:                                      # outside quotes a backslash only quotes a double quote
+            if f[i] == "\\" and f[i + 1:i + 2] == '"':
+                i += 1
+            nodes.append(("ch", f[i]))
+            i += 1
+    return nodes
+
+
+def _dch_num(k, t):
+    """A numeric keyword: (integer value, zero-padded width, strftime code, its FM code) on timestamp t."""
+    year, iso = f"year({t})", f"isoyear({t})"
+    return {
+        "YYYY": (year, 4, "%Y", "%Y"), "YYY": (f"({year} % 1000)", 3, None, None),
+        "YY": (f"({year} % 100)", 2, "%y", None), "Y": (f"({year} % 10)", 1, None, None),
+        "IYYY": (iso, 4, None, None), "IYY": (f"({iso} % 1000)", 3, None, None),
+        "IY": (f"({iso} % 100)", 2, None, None), "I": (f"({iso} % 10)", 1, None, None),
+        "MM": (f"month({t})", 2, "%m", "%-m"),
+        "DD": (f"day({t})", 2, "%d", "%-d"), "DDD": (f"dayofyear({t})", 3, "%j", "%-j"),
+        "HH24": (f"hour({t})", 2, "%H", "%-H"), "HH12": (f"((hour({t}) + 11) % 12 + 1)", 2, "%I", "%-I"),
+        "HH": (f"((hour({t}) + 11) % 12 + 1)", 2, "%I", "%-I"), "MI": (f"minute({t})", 2, "%M", "%-M"),
+        "SS": (f"second({t})", 2, "%S", "%-S"), "MS": (f"(microsecond({t}) % 1000000 // 1000)", 3, "%g", "%g"),
+        "US": (f"(microsecond({t}) % 1000000)", 6, "%f", "%f"), "D": (f"(dayofweek({t}) + 1)", 1, None, None),
+        "ID": (f"isodow({t})", 1, None, None), "W": (f"((day({t}) - 1) // 7 + 1)", 1, None, None),
+        "WW": (f"((dayofyear({t}) - 1) // 7 + 1)", 2, None, None), "IW": (f"week({t})", 2, None, None),
+        "IDDD": (f"((week({t}) - 1) * 7 + isodow({t}))", 3, None, None), "Q": (f"quarter({t})", 1, None, None),
+        "CC": (f"century({t})", 2, None, None), "J": (f"CAST(julian(CAST({t} AS DATE)) AS BIGINT)", 0, None, None),
+        "SSSS": (f"(hour({t}) * 3600 + minute({t}) * 60 + second({t}))", 0, None, None),
+        "SSSSS": (f"(hour({t}) * 3600 + minute({t}) * 60 + second({t}))", 0, None, None)}.get(k.upper())
+
+
+def _dch_sql(arg, nodes):
+    """DuckDB SQL for to_char over the timestamp expression `arg`. Runs of plain strftime codes and literals become
+    one strftime call; names that change case or pad, and the other keywords, become their own expressions. A
+    format that is one strftime call is that call; any other binds `arg` once (list_transform), so a volatile
+    argument (random(), a subquery) gives one value to every part. nodes None (a NULL or empty format) gives NULL,
+    as in Postgres. The column is named to_char from the leading strftime( or list_extract( (_pg_colname)."""
+    t = "_t"
+
+    def lit(s):
+        return "'" + s.replace("'", "''") + "'"
+
+    def th(v, kw_th):
+        sfx = (f"CASE WHEN {v} % 100 IN (11, 12, 13) THEN 'th' WHEN {v} % 10 = 1 THEN 'st' WHEN {v} % 10 = 2 "
+               f"THEN 'nd' WHEN {v} % 10 = 3 THEN 'rd' ELSE 'th' END")
+        return f" || upper({sfx})" if kw_th == "TH" else f" || {sfx}"
+
+    parts = []                                     # ("sf", strftime code text) or ("ex", SQL expression)
+    for node in nodes or []:
+        if node[0] == "ch":
+            parts.append(("sf", node[1].replace("%", "%%")))
+            continue
+        _, k, fm, tm, kth = node
+        if k in _DCH_NAMES:
+            code, case, width = _DCH_NAMES[k]
+            if not case and (fm or tm or not width):
+                parts.append(("sf", code))
+                continue
+            e = f"strftime({t}, '{code}')"
+            e = f"{case}({e})" if case else e
+            parts.append(("ex", e if fm or tm or not width else f"rpad({e}, {width}, ' ')"))
+        elif k.upper() in ("AM", "PM", "A.M.", "P.M.", "AD", "BC", "A.D.", "B.C."):
+            dots = "." in k
+            if k.upper() in ("AM", "PM", "A.M.", "P.M."):
+                e = f"CASE WHEN hour({t}) >= 12 THEN '{'P.M.' if dots else 'PM'}' ELSE '{'A.M.' if dots else 'AM'}' END"
+            else:
+                e = f"CASE WHEN year({t}) > 0 THEN '{'A.D.' if dots else 'AD'}' ELSE '{'B.C.' if dots else 'BC'}' END"
+            parts.append(("ex", f"lower({e})" if k.islower() else e))
+        elif k.upper() == "RM":
+            e = f"list_extract({_ROMAN}, month({t}))"
+            e = e if fm else f"rpad({e}, 4, ' ')"
+            parts.append(("ex", f"lower({e})" if k == "rm" else e))
+        elif k.upper() == "FX":
+            continue                               # to_date's fixed-format flag: prints nothing
+        elif k.upper().startswith("FF"):
+            e = f"substr(strftime({t}, '%f'), 1, {k[2]})"
+            parts.append(("ex", f"({e}{th(f'CAST({e} AS INTEGER)', kth) if kth else ''})"))
+        elif k.upper() == "Y,YYY":
+            e = f"CAST(year({t}) // 1000 AS VARCHAR) || ',' || lpad(CAST(year({t}) % 1000 AS VARCHAR), 3, '0')"
+            parts.append(("ex", f"({e}{th(f'year({t})', kth) if kth else ''})"))
+        elif _dch_num(k, t):
+            v, width, code, fm_code = _dch_num(k, t)
+            fm = fm and k.upper() not in ("MS", "US")      # Postgres pads these under FM too
+            if not kth and (fm_code if fm else code):
+                parts.append(("sf", fm_code if fm else code))
+                continue
+            e = f"CAST({v} AS VARCHAR)" if fm or not width else f"lpad(CAST({v} AS VARCHAR), {width}, '0')"
+            parts.append(("ex", f"({e}{th(v, kth) if kth else ''})"))
+        else:                                      # the time-zone patterns (TZ, OF, TZH, TZM): as written (C10)
+            parts.append(("sf", k))
+    merged = []
+    for kind, s in parts:
+        if kind == "sf" and merged and merged[-1][0] == "sf":
+            merged[-1] = ("sf", merged[-1][1] + s)
+        else:
+            merged.append((kind, s))
+    if nodes is not None and len(merged) == 1 and merged[0][0] == "sf":
+        return f"strftime({arg}, {lit(merged[0][1])})"
+    body = " || ".join(f"strftime({t}, {lit(s)})" if kind == "sf" else s for kind, s in merged) or "''"
+    return f"list_extract(list_transform([{arg}], lambda {t}: {body if nodes is not None else 'CAST(NULL AS VARCHAR)'}), 1)"
 
 
 def _to_char(q):
-    """Postgres to_char(date/timestamp, 'YYYY-MM-DD ...') -> DuckDB strftime with the same layout (the
-    common date patterns; a non-literal format is left alone and errors as an unknown function)."""
+    """Postgres to_char(date/timestamp, 'fmt') -> DuckDB strftime and string functions with Postgres' output: its
+    keywords, case forms, padding and FM/TM/TH (5.72; the time-zone patterns print as written). A non-literal
+    format is left alone and errors as an unknown function."""
     out, pos = [], 0
-    for m in re.finditer(r"\bto_char\s*\(", q, re.I):
+    for m in re.finditer(r"(?:\bpg_catalog\s*\.\s*)?\bto_char\s*\(", q, re.I):
         if m.start() < pos:
             continue
         d, j, comma = 1, m.end(), None
@@ -2534,12 +2675,14 @@ def _to_char(q):
         if d or comma is None:
             continue
         fmt = q[comma + 1:j - 1].strip()
-        if not re.fullmatch(r"'[^']*'", fmt):
+        if re.fullmatch(r"'(?:[^']|'')*'", fmt):           # '' gives NULL, as in Postgres ('""' or 'FM' give '')
+            nodes = _dch_parse(fmt[1:-1].replace("''", "'")) if fmt != "''" else None
+        elif fmt.upper() == "NULL":
+            nodes = None
+        else:
             continue
-        f = fmt[1:-1]
-        for a, b in _TO_CHAR:
-            f = f.replace(a, b)
-        out.append(q[pos:m.start()] + f"strftime(CAST({q[m.end():comma]} AS TIMESTAMP), '{f}')")
+        sql = _dch_sql(f"CAST({_to_char(q[m.end():comma])} AS TIMESTAMP)", nodes)   # a to_char in its argument too
+        out.append(q[pos:m.start()] + sql)
         pos = j
     return "".join(out) + q[pos:] if out else q
 
@@ -2568,7 +2711,8 @@ def _pg_colname(name, query):
         return _pg_colname(m.group(1), query)
     if s.lower().startswith("unnest(generate_series("):
         return "generate_series"
-    if s.lower().startswith("strftime(") and re.search(r"\bto_char\s*\(", query, re.I):
+    if (re.match(r"(?:strftime|list_extract)\(", s, re.I) and _balanced_call(s, s.index("("))
+            and re.search(r"\bto_char\s*\(", query, re.I)):          # one whole to_char rewrite (_dch_sql)
         return "to_char"
     if re.match(r"(?i)CASE\b", s):
         return "case"
@@ -3989,9 +4133,10 @@ def _pg_error(e, query="", sent=None, at=0, whole=None, catalog=None) -> str:
          + _name_point(r"'[^']*\b%s\b[^']*'" % re.escape(m.group(1)), query)),
         (r'Catalog "([^"]+)" does not exist', _xdb),
         (r'(?:Scalar |Table |Aggregate |Pragma )?Function with name (\S+?) does not exist', _function),
-        # a privilege function called with the wrong number of arguments (the workspace's macros, 5.56)
+        # a macro of the workspace called with the wrong arguments: a privilege function (5.56), or any other
+        # (age, obj_description, ...: 5.72), in Postgres' words
         (r"Macro (\w+)\(\) does not support the supplied arguments",
-         lambda m: _priv_arity(m) if m.group(1).lower() in _PRIV_FUNCS else msg + where),
+         lambda m: _priv_arity(m) if m.group(1).lower() in _PRIV_FUNCS else _function(m)),
         (r"No function matches the given name and argument types '([^\w\s(]+|\w+)\((.*)\)'", _no_match),
         (r'Could not choose a best candidate function for the function call "([^\w\s(]+|\w+)\((.*)\)"', _not_unique),
         (r"Cannot compare values of type (.+?) and type (.+?) - an explicit cast is required", _compare),
