@@ -64,7 +64,8 @@ The checks, all run from the repo root:
   1. Run it at HEAD and on the tree, with and without `--force-v7`.
   2. Compare each pair with the command after the script.
   3. Report the changed calls, which must be exactly those the change intends, and the number of answers that
-     start `EXC`, which must be 0.
+     start `EXC`, which must be 0. Calls with `ORDER BY random()` (pilot 77 call 18) change in every replay and are
+     reported as expected noise (HANDOFF open note 46).
   ```python
   """replay.py CODE_ROOT RESULTS_DIR OUT.json [--force-v7]: every stored run_sql call, in order, per record."""
   import glob, json, os, sys
