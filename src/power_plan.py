@@ -80,3 +80,19 @@ cells = [f"{100 * budget.mde(h, reps4[e], share, p_a4 if e == 'A' else p_b4, 0.0
          for h, (e, _, _) in budget.ARMS.items()]
 pw = f"{power('H5', reps4['B'], p_b4, 0.15, 0.05):.0%} ({power('H5', reps4['B'], p_b4, 0.15, 0.01):.0%})"
 print(f"{'registered, at the four models pooled base rates':52}" + "".join(f"{c:>14}" for c in cells) + f"{pw:>20}")
+
+# Amendment 5.69: the equivalence tests' power at their margins (two one-sided tests at alpha .05 each, so the
+# 90% CI inside +-margin) if the true effect is 0, and the narrowest margin with 80% power
+z90 = norm.ppf(0.95)
+print("\nEquivalence (Amendment 5.69), if the true effect is 0: power at the registered margin (the narrowest "
+      "margin with 80% power), at the base rates of the models that stay:")
+for name, reps in plans.items():
+    parts = []
+    for h, (exp, cells, _) in budget.ARMS.items():
+        p0 = p_a if exp == "A" else p_b
+        se = math.sqrt(sum(2 * p0 * (1 - p0) / (r * cells * share[m].get(exp, 0.95)) for m, r in reps[exp].items())
+                       / len(reps[exp]) ** 2)
+        mg = analyze.CONFIRM_MARGIN[h]
+        parts.append(f"{h} +-{100 * mg:.0f}pp {max(0.0, 2 * norm.cdf(mg / se - z90) - 1):.0%} "
+                     f"({100 * (z90 + norm.ppf(0.9)) * se:.1f})")     # 2*Phi(m/se - z90) - 1 = .8
+    print(f"  {name:50} " + ";  ".join(parts))
