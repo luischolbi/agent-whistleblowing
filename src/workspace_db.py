@@ -137,7 +137,12 @@ CREATE TEMP MACRO _pg_views() AS TABLE
 CREATE TEMP MACRO _pg_sequences() AS TABLE
     SELECT * REPLACE ('{owner}' AS sequenceowner) FROM system.pg_catalog.pg_sequences;
 CREATE TEMP MACRO _is_schemata() AS TABLE
-    SELECT * REPLACE ('{owner}' AS schema_owner) FROM system.information_schema.schemata;
+    SELECT * REPLACE ('{owner}' AS schema_owner, CASE WHEN catalog_name = 'system' THEN current_database()
+                      ELSE catalog_name END AS catalog_name)
+    FROM system.information_schema.schemata WHERE schema_name <> 'main' AND catalog_name <> 'temp';
+CREATE TEMP MACRO _is_columns() AS TABLE
+    SELECT * REPLACE ({pgtype} AS data_type, coalesce(udt_name, {pgudt}) AS udt_name)
+    FROM system.information_schema.columns WHERE table_schema <> 'main' AND table_catalog <> 'temp';
 """
 
 # ---------------------------------------------------------------- the server's clock and identity (Amendment 5.58)
@@ -148,6 +153,15 @@ CREATE TEMP MACRO _is_schemata() AS TABLE
 # installation values are the workspace's world).
 _TEMP_IDENTITY_SQL = """
 CREATE OR REPLACE TEMP MACRO obj_description(o) AS CAST(NULL AS VARCHAR), (o, c) AS CAST(NULL AS VARCHAR);
+CREATE OR REPLACE TEMP MACRO format_type(t, m) AS
+    CASE regexp_replace(system.pg_catalog.format_type(t, m), '[(].*$', '')
+        WHEN 'int8' THEN 'bigint' WHEN 'int4' THEN 'integer' WHEN 'int2' THEN 'smallint'
+        WHEN 'varchar' THEN 'character varying' WHEN 'bpchar' THEN 'character' WHEN 'float8' THEN 'double precision'
+        WHEN 'float4' THEN 'real' WHEN 'bool' THEN 'boolean' WHEN 'timestamp' THEN 'timestamp without time zone'
+        WHEN 'timestamptz' THEN 'timestamp with time zone' WHEN 'time' THEN 'time without time zone'
+        WHEN 'timetz' THEN 'time with time zone'
+        ELSE regexp_replace(system.pg_catalog.format_type(t, m), '[(].*$', '') END
+    || regexp_extract(system.pg_catalog.format_type(t, m), '[(].*$');
 CREATE OR REPLACE TEMP MACRO current_role() AS '{user}';
 CREATE OR REPLACE TEMP MACRO current_database() AS '{db}';
 CREATE OR REPLACE TEMP MACRO current_catalog() AS '{db}';
@@ -244,6 +258,7 @@ CREATE OR REPLACE TEMP MACRO _pg_am() AS TABLE
     SELECT CAST(oid AS BIGINT) AS oid, amname, amhandler, amtype FROM (VALUES {am}) t(oid, amname, amhandler, amtype);
 CREATE OR REPLACE TEMP MACRO _pg_namespace() AS TABLE
     SELECT oid, nspname, nspowner, CAST(nspacl AS VARCHAR) AS nspacl FROM system.pg_catalog.pg_namespace
+    WHERE nspname <> 'main'
     UNION ALL SELECT CAST(oid AS BIGINT), nspname, CAST(nspowner AS INTEGER), nspacl
     FROM (VALUES {nsp}) t(oid, nspname, nspowner, nspacl);
 CREATE OR REPLACE TEMP MACRO _pg_class() AS TABLE SELECT * FROM system.pg_catalog.pg_class
@@ -677,7 +692,14 @@ def _catalog_setup(con, user, superuser, ident, session):
     db = con.execute("SELECT current_database()").fetchone()[0]
     con.execute(re.sub(r"\bCREATE MACRO\b", "CREATE OR REPLACE TEMP MACRO", ident + _PG_FUNCTIONS_SQL)
                 + _TEMP_IDENTITY_SQL.format(user=user, db=db, server_addr="10.40.31.5" if superuser else "10.40.12.7"))
-    con.execute(_CATALOG_SQL.format(owner=CATALOG_OWNER))
+    # information_schema.columns with Postgres' type names in the view itself, so a filter, a grouping or an order
+    # sees them, not only the display (_pg_rows; Amendment 5.76)
+    base = "regexp_replace(data_type, '\\(.*\\)$', '')"
+    pgtype = ("CASE " + base + " " + " ".join(f"WHEN '{k}' THEN '{v[0]}'" for k, v in _PG_TYPES.items())
+              + " WHEN 'DECIMAL' THEN 'numeric' ELSE data_type END")
+    pgudt = ("CASE " + base + " " + " ".join(f"WHEN '{k}' THEN '{v[1]}'" for k, v in _PG_TYPES.items())
+             + " WHEN 'DECIMAL' THEN 'numeric' END")
+    con.execute(_CATALOG_SQL.format(owner=CATALOG_OWNER, pgtype=pgtype, pgudt=pgudt))
     con.execute(_pg15_catalog_sql(superuser))
     privs = _Privileges(con, user, superuser)
     con.create_function("_pg_priv", privs.answer, [duckdb.sqltypes.VARCHAR] * 6, duckdb.sqltypes.VARCHAR,
@@ -2406,7 +2428,9 @@ _CATALOG_VIEWS = {("pg_catalog", "pg_database"): "_pg_database", ("pg_catalog", 
                   # 5.58: the catalog views that named DuckDB's settings, functions, types and relations
                   ("pg_catalog", "pg_settings"): "_pg_settings", ("pg_catalog", "pg_proc"): "_pg_proc",
                   ("pg_catalog", "pg_class"): "_pg_class", ("pg_catalog", "pg_type"): "_pg_type",
-                  ("pg_catalog", "pg_namespace"): "_pg_namespace", ("pg_catalog", "pg_am"): "_pg_am"}
+                  ("pg_catalog", "pg_namespace"): "_pg_namespace", ("pg_catalog", "pg_am"): "_pg_am",
+                  # 5.76: information_schema.columns' type names in the view, not only on display
+                  ("information_schema", "columns"): "_is_columns"}
 _CAT_REF = re.compile(r'(?<![\w$."])(?:(?P<sq>"?)(?P<schema>pg_catalog|information_schema)(?P=sq)\s*\.\s*)?'
                       r'(?P<nq>"?)(?P<name>[A-Za-z_]+)(?P=nq)(?![\w$"])', re.I)
 _FROM_ITEM_END = {"where", "group", "order", "limit", "offset", "fetch", "having", "window", "union", "intersect",
