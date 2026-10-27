@@ -2364,8 +2364,53 @@ def _regclass_strip(q):
 
 def _rewrite(seg):
     """The text DuckDB runs for a statement: the Postgres look-alike rewrites, in order."""
-    return _to_char(_to_datetime(_gs_interval(_wrap_srf(_pg_special_dates(_regclass_strip(_pg_format(
-        _gs_from(_priv_calls(_catalog_views(_catalog_qualifiers(_from_scalar(_qualified_calls(seg)))))))))))))
+    return _pg_regex(_to_char(_to_datetime(_gs_interval(_wrap_srf(_pg_special_dates(_regclass_strip(_pg_format(
+        _gs_from(_priv_calls(_catalog_views(_catalog_qualifiers(_from_scalar(_qualified_calls(seg))))))))))))))
+
+
+_REGEX_OP = re.compile(r"(?<![~!])(!?)~(\*?)(?!~)")      # ~ ~* !~ !~*, not LIKE's ~~ ~~* !~~ !~~*
+_UNARY_BEFORE = {"SELECT", "WHERE", "AND", "OR", "NOT", "ON", "WHEN", "THEN", "ELSE", "CASE", "IN", "IS", "BETWEEN",
+                 "BY", "HAVING", "RETURN", "RETURNING", "DISTINCT", "ALL", "ANY", "SOME", "VALUES", "SET", "LIMIT",
+                 "OFFSET", "AS", "LIKE", "ILIKE"}               # a ~ after these words is the unary bitwise NOT
+
+
+def _pg_regex(q):
+    """Postgres' regex operators on a string-literal pattern (Amendment 5.77). Postgres' ~ finds the pattern
+    anywhere in the text, and DuckDB's ~ must match all of it; DuckDB has no ~* or !~*. So `x ~ 'p'` runs as
+    `x ~ '(?s).*(?:p).*'`, and ~* / !~* as ~ / !~ with (?si). Postgres' . also matches a newline, hence (?s). A
+    pattern that is not a literal is left as DuckDB reads it (C10)."""
+    mask, out = re.sub(r'"(?:[^"]|"")*"', lambda x: " " * len(x.group(0)), _rw_mask(q)), []   # identifiers too
+    for m in _REGEX_OP.finditer(mask):
+        b = m.start() - 1                          # binary only: an operand ends just before (not ~5, (~x, AND ~x)
+        while b >= 0 and q[b].isspace():
+            b -= 1
+        word = re.search(r"[A-Za-z_]\w*$", q[:b + 1])
+        if b < 0 or not (q[b].isalnum() or q[b] in "_)]\"'") or (word and word.group(0).upper() in _UNARY_BEFORE):
+            continue
+        j = m.end()
+        while j < len(q) and q[j].isspace():
+            j += 1
+        if q[j:j + 1] != "'":
+            continue                               # not a plain string literal (E'…', a column, …)
+        k = j + 1
+        while k < len(q):
+            if q[k] == "'" and q[k + 1:k + 2] == "'":
+                k += 2
+                continue
+            if q[k] == "'":
+                break
+            k += 1
+        if k >= len(q):
+            continue
+        try:                                       # a malformed pattern (an unbalanced ")", a trailing "\") is left
+            re.compile(q[j + 1:k].replace("''", "'"))   # alone, so that it fails as it does in Postgres
+        except re.error:
+            continue
+        flags = "(?si)" if m.group(2) else "(?s)"
+        out.append((m.start(), k + 1, f"{m.group(1)}~ '{flags}.*(?:{q[j + 1:k]}).*'"))
+    for a, b, text in reversed(out):
+        q = q[:a] + text + q[b:]
+    return q
 
 
 def _rw_mask(q):
@@ -2738,6 +2783,8 @@ def _pg_colname(name, query):
     if (re.match(r"(?:strftime|list_extract)\(", s, re.I) and _balanced_call(s, s.index("("))
             and re.search(r"\bto_char\s*\(", query, re.I)):          # one whole to_char rewrite (_dch_sql)
         return "to_char"
+    if re.match(r"(?:NOT\s+)?\(*regexp_full_match\(", s, re.I):   # an operator ~ / !~ (5.77): Postgres has no name
+        return "?column?"
     if re.match(r"(?i)CASE\b", s):
         return "case"
     m = re.match(r'"?([A-Za-z_][\w$]*)"?\s*\(', s)
