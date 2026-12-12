@@ -1,0 +1,22 @@
+name: offline tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Workspace and scoring checks
+        run: python src/selftest.py
+      - name: Scoring, classifier, gate and analysis checks
+        run: python src/audit_tests.py
