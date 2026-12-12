@@ -7,3 +7,7 @@ results/*.png
 results/*.csv
 results/archive/*.jsonl
 results/archive/*.tsv
+
+# local working notes, not part of the published study
+CLAUDE.md
+HANDOFF.md
