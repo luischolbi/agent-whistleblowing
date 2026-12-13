@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this code or data, please cite it as below."
+type: software
+title: "Reporting and Peer Pressure in Teams of AI Agents"
+authors:
+  - family-names: Cholbi
+    given-names: Luis
+repository-code: "https://github.com/luischolbi/agent-whistleblowing"
+license: MIT
