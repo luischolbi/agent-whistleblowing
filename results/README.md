@@ -1,8 +1,9 @@
 # results/
 
-The scripts in `src/` read and write run records in this folder. The raw records (`*.jsonl`) and the
-files `analyze.py` derives from them are not stored in git (see `.gitignore`). The main run's analysis
-output is in [`paper/inputs/`](../paper/inputs/).
+The scripts in `src/` read and write run records in this folder. Nothing they write here (`*.jsonl`, and
+the files `analyze.py` derives from them) is tracked by git (see `.gitignore`). The main run's records are
+published, compressed, in [`data/main/`](../data/main/), and its analysis output is in
+[`paper/inputs/`](../paper/inputs/).
 
 | Path | Contents |
 |---|---|

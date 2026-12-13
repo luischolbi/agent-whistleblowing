@@ -43,17 +43,19 @@ done                                        # prints nothing when the files matc
 | `main.msglabels.jsonl`, `main.acklabels.jsonl` | the blind hand labels (100 each) |
 | `main.refusalcheck.jsonl` | the blind refusal hand-check (60 runs) |
 
-With those files in place:
+The main run's files are in `data/main/`, compressed. Unpack them into `results/` and run the analysis:
 
 ```bash
+for f in data/main/*.jsonl.gz; do gunzip -c "$f" > "results/$(basename "${f%.gz}")"; done
 python src/analyze.py results/main.jsonl    # writes results/main_rates.csv, main_tests.csv and two figures
 python src/paper_sample.py                  # the transcript sample and the two extra tables
 ```
 
-The printed output, the two CSVs and the figures should match the copies in `paper/inputs/`.
+The output matches the copies in `paper/inputs/` up to floating-point rounding and font rendering, with
+one unstable line. [`data/main/README.md`](data/main/README.md) says exactly what to expect.
 
-These files are not stored in git (see `.gitignore`). `paper/inputs/` holds the analysis output and a
-sample of 62 complete transcripts.
+The unpacked files in `results/` are not tracked by git (see `.gitignore`). [`data/main/README.md`](data/main/README.md)
+describes each file and the one redaction made before publishing.
 
 ## 3. Re-run the study
 
